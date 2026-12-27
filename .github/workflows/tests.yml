@@ -1,6 +1,7 @@
 name: CI Tests
 
 on:
+  workflow_dispatch:
   push:
     branches: [ main ]
   pull_request:
@@ -99,3 +100,85 @@ jobs:
         run: |
           docker stop test-api-container || true
           docker rm -f test-api-container || true
+
+  package:
+    name: Build Vercel application
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Build React with same-origin prediction requests
+        working-directory: frontend
+        env:
+          VITE_API_BASE_URL: /
+        run: |
+          npm ci
+          npm run build
+          test -s dist/index.html
+      - name: Stage FastAPI runtime and static assets
+        run: |
+          mkdir -p site/models
+          cp inference_helper.py validation.py risk_scoring.py explainability.py site/
+          cp models/{hybrid_logistic_regression.joblib,model_manifest.json} site/models/
+          cp requirements-runtime.txt site/requirements.txt
+          cp api.py site/app.py
+          cp -R frontend/dist site/public
+          # Serve the shell even when the framework routes / to FastAPI.
+          cp frontend/dist/index.html site/shell.html
+          cat >> site/app.py <<'PY'
+
+          from fastapi.responses import FileResponse
+
+          @app.get("/", include_in_schema=False)
+          def frontend_index():
+              return FileResponse(Path(__file__).with_name("shell.html"))
+          PY
+          python -m py_compile site/app.py
+          rm -r site/__pycache__
+          echo '3.12' > site/.python-version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vercel-site
+          path: site/
+          include-hidden-files: true
+          retention-days: 1
+
+  deploy:
+    name: Deploy production
+    needs: [container, package]
+    if: github.repository == 'Mr-C-Tejesh/alternative-credit-scoring' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    environment: production
+    concurrency:
+      group: vercel-production
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: vercel-site
+          path: site
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm install --global vercel@latest
+      - name: Deploy to Vercel and check readiness
+        working-directory: site
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_SCOPE: ${{ vars.VERCEL_SCOPE }}
+        run: |
+          : "${VERCEL_TOKEN:?Set the production environment secret VERCEL_TOKEN}"
+          : "${VERCEL_SCOPE:?Set the production environment variable VERCEL_SCOPE to the Vercel team slug}"
+          url=$(vercel deploy --prod --yes --scope "$VERCEL_SCOPE" \
+            --project alternative-credit-scoring --create-if-missing --token "$VERCEL_TOKEN")
+          echo "Deployment: $url" >> "$GITHUB_STEP_SUMMARY"
+          vercel curl /ready --deployment "$url" --scope "$VERCEL_SCOPE" --token "$VERCEL_TOKEN" -- --fail --retry 3
+          vercel curl / --deployment "$url" --scope "$VERCEL_SCOPE" --token "$VERCEL_TOKEN" -- --fail --output /dev/null
